@@ -1,3 +1,4 @@
+import hashlib
 import html
 import json
 import logging
@@ -7,6 +8,8 @@ import secrets
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 from storage import Storage
@@ -22,6 +25,7 @@ CHAT_REF = re.compile(r"(?:@[A-Za-z0-9_]{5,32}|-100[0-9]+)")
 INVITE = re.compile(r"https://t\.me/(?:\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+|[A-Za-z0-9_]{5,32})")
 PAGE_SIZE = 7
 LOG = logging.getLogger("str1mer")
+PUBLISH_CHANNEL_ID = -1003886867506
 
 
 def esc(value):
@@ -144,42 +148,79 @@ class Str1Mer:
         self.info = info
         self.admin_ids = frozenset(admin_ids)
         self.photo_ids = {}
+        self.requests = ThreadPoolExecutor(max_workers=5, thread_name_prefix="telegram-extra")
 
     def send(self, chat, text, rows=()):
         return self.api.call("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
                              reply_markup=keyboard(rows), link_preview_options={"is_disabled": True})
 
+    def photo_cache(self, art, path):
+        if art not in self.photo_ids:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            key = f"cover:{self.info['id']}:{art}"
+            row = self.db.one("SELECT value FROM settings WHERE key=?", key)
+            prefix = digest + ":"
+            cached = row["value"][len(prefix):] if row and row["value"].startswith(prefix) else None
+            self.photo_ids[art] = (key, prefix, cached)
+        return self.photo_ids[art]
+
+    def photo_screen(self, chat, text, rows, art, old):
+        path = ROOT / "assets" / f"{art}.jpg"
+        key, prefix, cached = self.photo_cache(art, path)
+        fields = dict(chat_id=chat, reply_markup=keyboard(rows))
+        editing = bool(old and old.get("photo"))
+
+        while True:
+            try:
+                if editing:
+                    media = {"type": "photo", "media": cached or "attach://cover", "caption": text,
+                             "parse_mode": "HTML"}
+                    upload = None if cached else ("cover", path)
+                    result = self.api.call("editMessageMedia", upload=upload, message_id=old["message_id"],
+                                           media=media, **fields)
+                elif cached:
+                    result = self.api.call("sendPhoto", photo=cached, caption=text, parse_mode="HTML", **fields)
+                else:
+                    result = self.api.call("sendPhoto", upload=("photo", path), caption=text,
+                                           parse_mode="HTML", **fields)
+                break
+            except TelegramError as error:
+                description = str(error).lower()
+                if editing and "message is not modified" in description:
+                    return old
+                if error.code == 400 and cached and any(fragment in description for fragment in (
+                        "file identifier", "file reference", "file_reference")):
+                    self.photo_ids[art] = (key, prefix, None)
+                    self.db.write("DELETE FROM settings WHERE key=?", key)
+                    cached = None
+                    continue
+                if error.code != 400 or not editing:
+                    raise
+                editing = False
+
+        if not cached:
+            file_id = result["photo"][-1]["file_id"]
+            self.db.write("INSERT INTO settings(key,value) VALUES(?,?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, prefix + file_id)
+            self.photo_ids[art] = (key, prefix, file_id)
+        if old and not editing:
+            self.dismiss(chat, old["message_id"])
+        return result
+
     def screen(self, chat, text, rows=(), art=None, old=None):
         if art:
-            cached = self.photo_ids.get(art)
-            if cached and old and old.get("photo"):
-                media = {"type": "photo", "media": cached, "caption": text, "parse_mode": "HTML"}
-                try:
-                    return self.api.call("editMessageMedia", chat_id=chat, message_id=old["message_id"],
-                                         media=media, reply_markup=keyboard(rows))
-                except TelegramError as error:
-                    if "message is not modified" in str(error).lower():
-                        return old
-                    if error.code != 400:
-                        raise
-            fields = dict(chat_id=chat, caption=text, parse_mode="HTML", reply_markup=keyboard(rows))
-            if cached:
-                result = self.api.call("sendPhoto", photo=cached, **fields)
-            else:
-                result = self.api.call("sendPhoto", upload=("photo", ROOT / "assets" / f"{art}.jpg"), **fields)
-                self.photo_ids[art] = result["photo"][-1]["file_id"]
-        else:
-            if old and old.get("text"):
-                try:
-                    return self.api.call("editMessageText", chat_id=chat, message_id=old["message_id"],
-                                         text=text, parse_mode="HTML", reply_markup=keyboard(rows),
-                                         link_preview_options={"is_disabled": True})
-                except TelegramError as error:
-                    if "message is not modified" in str(error).lower():
-                        return old
-                    if error.code != 400:
-                        raise
-            result = self.send(chat, text, rows)
+            return self.photo_screen(chat, text, rows, art, old)
+        if old and old.get("text"):
+            try:
+                return self.api.call("editMessageText", chat_id=chat, message_id=old["message_id"],
+                                     text=text, parse_mode="HTML", reply_markup=keyboard(rows),
+                                     link_preview_options={"is_disabled": True})
+            except TelegramError as error:
+                if "message is not modified" in str(error).lower():
+                    return old
+                if error.code != 400:
+                    raise
+        result = self.send(chat, text, rows)
         if old:
             self.dismiss(chat, old["message_id"])
         return result
@@ -294,17 +335,19 @@ class Str1Mer:
         rows.append(back("profile" if prefix == "h" else "a"))
         return self.screen(chat, text, rows, "history" if prefix == "h" else None, old)
 
+    def is_subscribed(self, chat, channel):
+        member = self.api.call("getChatMember", chat_id=channel["id"], user_id=chat)
+        return (member["status"] in {"creator", "administrator", "member"} or
+                (member["status"] == "restricted" and member.get("is_member")))
+
     def issue(self, chat, slug, old=None):
         file = self.file_by_slug(slug)
         if not file or not file["active"]:
             return self.screen(chat, "Этот файл скрыт или ссылка недействительна.", [back()], old=old)
-        missing = []
+        channels = self.db.rows("SELECT * FROM channels")
         try:
-            for channel in self.db.rows("SELECT * FROM channels"):
-                member = self.api.call("getChatMember", chat_id=channel["id"], user_id=chat)
-                if (member["status"] not in {"creator", "administrator", "member"} and
-                        not (member["status"] == "restricted" and member.get("is_member"))):
-                    missing.append(channel)
+            results = self.requests.map(partial(self.is_subscribed, chat), channels)
+            missing = [channel for channel, subscribed in zip(channels, results) if not subscribed]
         except TelegramError:
             return self.screen(chat, "Проверка подписок временно недоступна. Попробуй ещё раз.",
                                [[button("Повторить", f"get:{slug}", style="primary")], back()], "gate", old)
@@ -347,6 +390,7 @@ class Str1Mer:
             [button("➕ Добавить файл", "a:add", style="success")],
             [button("📂 Файлы", "af:0"), button("📬 Заявки", "as:0")],
             [button("🔔 Обязательные подписки", "ac:0")],
+            [button("👤 Выдать админку в канале", "a:grantpost")],
             [button("📢 Рассылка", "a:broadcast"), button("📊 Статистика", "a:stats")],
             [button("💵 Изменить цены", "a:prices")], back(),
         ], old=old)
@@ -460,6 +504,43 @@ class Str1Mer:
             except TelegramError as error:
                 LOG.info("Уведомление администратору пропущено: код %s", error.code)
 
+    def grant_channel_publishing(self, chat, text):
+        if not re.fullmatch(r"[0-9]{1,16}", text) or not valid_admin_id(int(text)):
+            return self.ask(chat, "Введи числовой Telegram ID пользователя.")
+        user_id = int(text)
+        channel = PUBLISH_CHANNEL_ID
+        try:
+            target = self.api.call("getChat", chat_id=channel)
+            if target["type"] != "channel":
+                return self.ask(chat, "Указанный чат не является каналом.")
+            bot = self.api.call("getChatMember", chat_id=channel, user_id=self.info["id"])
+            if bot["status"] != "administrator" or not (
+                    bot.get("can_promote_members") and bot.get("can_post_messages")):
+                return self.ask(chat, "Дай боту в канале права «Добавление администраторов» и «Публикация сообщений».")
+            member = self.api.call("getChatMember", chat_id=channel, user_id=user_id)
+            status = member["status"]
+            if status == "creator" or (status == "administrator" and member.get("can_post_messages")):
+                return self.ask(chat, "У этого пользователя уже есть право публиковать сообщения.")
+            if status == "administrator":
+                return self.ask(chat, "Пользователь уже администратор. Включи ему публикацию в настройках канала, "
+                                "чтобы сохранить остальные права.")
+            if status != "member":
+                return self.send(chat, "Пользователь должен сначала вступить в канал. Затем отправь его ID ещё раз.", [
+                    back("a"),
+                ])
+            result = self.api.call("promoteChatMember", chat_id=channel, user_id=user_id,
+                                   can_post_messages=True, can_promote_members=False,
+                                   can_edit_messages=False, can_delete_messages=False,
+                                   can_change_info=False, can_invite_users=False)
+        except TelegramError as error:
+            return self.ask(chat, f"Telegram отклонил операцию.\n{esc(error)}")
+        if result is not True:
+            return self.ask(chat, "Telegram не подтвердил выдачу прав.")
+        self.clear(chat)
+        LOG.info("Выдано право публикации: админ %s, пользователь %s, канал %s", chat, user_id, channel)
+        return self.send(chat, f"✅ Пользователь <code>{user_id}</code> получил право публикации "
+                         f"в канале «{esc(target['title'])}».", [back("a")])
+
     def handle_draft(self, chat, message, draft):
         step = draft["step"]
         data = json.loads(draft["data"])
@@ -468,6 +549,8 @@ class Str1Mer:
         if not step.startswith("suggest_") and chat not in self.admin_ids:
             self.clear(chat)
             return
+        if step == "admin_grantpost":
+            return self.grant_channel_publishing(chat, text)
         if step == "suggest_demo":
             if message.get("photo"):
                 kind, file_id = "photo", message["photo"][-1]["file_id"]
@@ -563,6 +646,8 @@ class Str1Mer:
         if action == "a":
             return self.show_admin(chat, old)
         forms = {
+            "a:grantpost": ("admin_grantpost", "Введи числовой Telegram ID пользователя, которому нужно "
+                            "выдать право публикации в закрытом канале."),
             "a:add": ("admin_document", "Отправь файл как документ."),
             "a:addchannel": ("admin_channel", "Пришли <code>@username</code> публичного канала. Для закрытого "
                              "пришли <code>-100… https://t.me/+…</code> одним сообщением."),
@@ -659,23 +744,25 @@ class Str1Mer:
             return self.handle_draft(chat, message, draft)
         return self.send(chat, "Открой /start для навигации или перейди по ссылке на файл из канала.")
 
+    def acknowledge(self, callback_id, **options):
+        try:
+            self.api.call("answerCallbackQuery", callback_query_id=callback_id, **options)
+        except TelegramError as error:
+            if error.code != 400:
+                LOG.info("Подтверждение кнопки: Telegram API %s", error.code)
+
     def callback(self, callback):
         user = callback["from"]
         old = callback.get("message")
         chat = user["id"]
         action = callback.get("data", "")
         if not old or old["chat"]["type"] != "private" or old["chat"]["id"] != chat:
-            return self.api.call("answerCallbackQuery", callback_query_id=callback["id"])
+            return self.acknowledge(callback["id"])
         public = {"home", "profile", "help", "suggest", "ads", "prices", "close"}
         public_action = action in public or action.startswith(("h:", "get:", "view:"))
         if not public_action and chat not in self.admin_ids:
-            return self.api.call("answerCallbackQuery", callback_query_id=callback["id"],
-                                 text="Админ-панель недоступна.", show_alert=True)
-        try:
-            self.api.call("answerCallbackQuery", callback_query_id=callback["id"])
-        except TelegramError as error:
-            if error.code != 400:
-                raise
+            return self.acknowledge(callback["id"], text="Админ-панель недоступна.", show_alert=True)
+        self.requests.submit(self.acknowledge, callback["id"])
         self.register(user)
         if action == "close":
             return self.dismiss(chat, old["message_id"])
@@ -790,6 +877,7 @@ class Str1Mer:
         finally:
             stop.set()
             worker.join(timeout=2)
+            self.requests.shutdown(cancel_futures=True)
 
 
 def instance_lock(path):
